@@ -9,3 +9,5 @@ backend/data/*.json
 backend/data/backups/*.json
 dist/
 build/
+architecture_diagram.html
+architecture_model.json
