@@ -84,6 +84,7 @@ const server = app.listen(config.port, async () => {
 
       polling = new TelegramPolling({
         token: config.telegram.token,
+        allowedChatId: config.telegram.allowedChatId,
         interval: config.telegram.pollingInterval,
         dataFile: config.dataFile,
         eventsService, // если polling использует сервис

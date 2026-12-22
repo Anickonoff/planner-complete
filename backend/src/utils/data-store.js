@@ -92,15 +92,12 @@ export async function ensureDataStore(filePath, allowRecovery = true) {
     throw error;
   }
 
-  if (!raw.trim()) {
-    const store = cloneDefaultStore();
-    await writeJsonAtomic(filePath, store);
-    return store;
-  }
-
   let json;
   try {
     json = JSON.parse(raw);
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      throw new TypeError("Expected an object as data store root");
+    }
   } catch (error) {
     if (!allowRecovery) {
       throw error;

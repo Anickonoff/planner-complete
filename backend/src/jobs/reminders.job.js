@@ -1,5 +1,6 @@
 import cron from "node-cron";
-import fs from "fs/promises";
+import { ensureDataStore } from "../utils/data-store.js";
+import { logger } from "../utils/logger.js";
 import { telegramRequest } from "../api/telegram/telegram.client.js";
 import { formatEventDateForUser } from "../utils/date.js";
 import { config } from "../config/index.js";
@@ -16,8 +17,7 @@ export class RemindersJob {
   }
 
   async loadEvents() {
-    const raw = await fs.readFile(this.dataFile, "utf-8");
-    return JSON.parse(raw).events || [];
+    return (await ensureDataStore(this.dataFile)).events;
   }
 
   async send(chatId, text) {
@@ -28,34 +28,36 @@ export class RemindersJob {
   }
 
   start() {
+    const schedule = (expression, action, options) => {
+      this.tasks.push(cron.schedule(expression, async () => {
+        try {
+          await action();
+        } catch (error) {
+          logger.error("Scheduled job failed", { expression, error });
+        }
+      }, options));
+    };
     if (this.eventsService) {
-      this.tasks.push(
-        cron.schedule("*/5 * * * *", async () => {
-          await this.eventsService.autoCompleteDueEvents();
-        })
-      );
+      schedule("*/5 * * * *", () => this.eventsService.autoCompleteDueEvents());
     }
-
-    // Каждый день в 09:00 — напоминания на завтра
-    this.tasks.push(
-      cron.schedule("0 9 * * *", async () => {
-        await this.remindTomorrow();
-      })
-    );
-
-    // Каждый понедельник в 09:00 — план на неделю
-    this.tasks.push(
-      cron.schedule("0 9 * * 1", async () => {
-        // cron.schedule("* * * * *", async () => {
-        await this.remindWeek();
-      })
-    );
+    schedule("0 9 * * *", () => this.remindTomorrow(), { timezone: config.timeZone });
+    schedule("0 9 * * 1", () => this.remindWeek(), { timezone: config.timeZone });
   }
 
   stop() {
     for (const task of this.tasks) {
       task.stop();
     }
+  }
+
+  async deliver(chatId, text, keys) {
+    try {
+      await this.send(chatId, text);
+    } catch (error) {
+      logger.error("Reminder delivery failed", { chatId, error });
+      return;
+    }
+    for (const key of keys) await markReminderSent(this.dataFile, key);
   }
 
   async remindTomorrow() {
@@ -81,13 +83,15 @@ export class RemindersJob {
         continue;
       }
 
+      const chatId = recipient(event);
+      if (chatId === null) continue;
       const dateText = formatEventDateForUser(event, config.timeZone);
 
-      await this.send(
-        event.chatId,
-        `⏰ Напоминание\n\n` + `Завтра:\n` + `${event.title}\n` + `${dateText}`
+      await this.deliver(
+        chatId,
+        `⏰ Напоминание\n\n` + `Завтра:\n` + `${event.title}\n` + `${dateText}`,
+        [dedupKey]
       );
-      await markReminderSent(this.dataFile, dedupKey);
     }
   }
 
@@ -103,7 +107,7 @@ export class RemindersJob {
     const reminderDate = format(startOfNextWeek, "yyyy-MM-dd");
     const endOfNextWeek = addWeeks(startOfNextWeek, 1);
 
-    const weekEvents = [];
+    const groups = new Map();
 
     for (const event of events) {
       const eventZoned = toZonedTime(
@@ -121,32 +125,40 @@ export class RemindersJob {
         continue;
       }
 
-      weekEvents.push({
+      const chatId = recipient(event);
+      if (chatId === null) continue;
+      if (!groups.has(chatId)) groups.set(chatId, []);
+      groups.get(chatId).push({
         event,
         zonedDate: eventZoned,
         dedupKey,
       });
     }
 
-    if (weekEvents.length === 0) return;
-    weekEvents.sort((a, b) => a.zonedDate - b.zonedDate);
-
-    const text =
-      "📅 События на следующую неделю:\n\n" +
-      weekEvents
-        .map(({ event }) => {
-          const dateText = formatEventDateForUser(event, config.timeZone);
-          return `• ${dateText} — ${event.title}\n id: ${event.id}`;
-        })
-        .join("\n");
-
-    // отправляем сообщение
-    await this.send(weekEvents[0].event.chatId, text);
-    // ПОСЛЕ успешной отправки — отмечаем все события
-    for (const { dedupKey } of weekEvents) {
-      await markReminderSent(this.dataFile, dedupKey);
+    for (const [chatId, weekEvents] of groups) {
+      weekEvents.sort((a, b) => new Date(a.event.eventDate) - new Date(b.event.eventDate));
+      const text =
+        "📅 События на следующую неделю:\n\n" +
+        weekEvents
+          .map(({ event }) => {
+            const dateText = formatEventDateForUser(event, config.timeZone);
+            return `• ${dateText} — ${event.title}\n id: ${event.id}`;
+          })
+          .join("\n");
+      await this.deliver(chatId, text, weekEvents.map(item => item.dedupKey));
     }
   }
+}
+
+function recipient(event) {
+  const address = typeof event.chatId === "string" ? event.chatId.trim() : event.chatId;
+  if (typeof address === "string" && address.startsWith("@")) return address;
+  const id = address == null || address === ""
+    ? config.telegram.allowedChatId
+    : typeof address === "string" && /^-?\d+$/.test(address) ? Number(address) : address;
+  if (Number.isSafeInteger(id) && id !== 0) return id;
+  logger.warn("Skipping reminder without recipient", { eventId: event.id });
+  return null;
 }
 
 function buildDedupKey(type, eventId, date) {

@@ -7,9 +7,35 @@ import {
   isSameDay,
   isSameMonth,
   isSameWeek,
+  parseISO,
   startOfDay,
   startOfWeek,
 } from "date-fns";
+
+export class EventValidationError extends Error {}
+
+function validateTitle(title) {
+  if (typeof title !== "string" || !title.trim()) {
+    throw new EventValidationError("Укажите название события");
+  }
+}
+
+function normalizeDate(value, pastMessage) {
+  const text = typeof value === "string" ? value.trim() : "";
+  const date = new Date(text);
+  // Date can silently roll an invalid ISO calendar date into the next month.
+  const calendarDate = text.match(/^\d{4}-\d{2}-\d{2}/)?.[0];
+  if (Number.isNaN(date.getTime()) ||
+      (calendarDate && Number.isNaN(parseISO(calendarDate).getTime()))) {
+    throw new EventValidationError("Неверная дата события");
+  }
+  if (date.getTime() < Date.now()) throw new EventValidationError(pastMessage);
+  return date.toISOString();
+}
+
+function chronological(a, b) {
+  return new Date(a.event.eventDate) - new Date(b.event.eventDate);
+}
 
 export class EventsService {
   constructor(repository) {
@@ -17,17 +43,9 @@ export class EventsService {
   }
 
   async createEvent(input) {
-    const eventDateUtc = new Date(input.eventDate);
-
-    // текущее время в TZ сервиса
-    const nowZoned = toZonedTime(new Date(), config.timeZone);
-    const eventZoned = toZonedTime(eventDateUtc, config.timeZone);
-
-    if (eventZoned < nowZoned) {
-      throw new Error("Нельзя создать событие в прошлом");
-    }
-
-    const event = createEvent(input);
+    validateTitle(input?.title);
+    const eventDate = normalizeDate(input.eventDate, "Нельзя создать событие в прошлом");
+    const event = createEvent({ ...input, eventDate });
 
     await this.repository.save((store) => {
       store.events.push(event);
@@ -44,15 +62,10 @@ export class EventsService {
       return { count: 0, nextEvent: null };
     }
 
-    const nowZoned = toZonedTime(new Date(), config.timeZone);
-
+    const now = Date.now();
     const upcoming = events
-      .map((event) => ({
-        event,
-        zonedDate: toZonedTime(new Date(event.eventDate), config.timeZone),
-      }))
-      .filter(({ zonedDate }) => zonedDate >= nowZoned)
-      .sort((a, b) => a.zonedDate - b.zonedDate);
+      .filter(event => new Date(event.eventDate).getTime() >= now)
+      .sort((a, b) => new Date(a.eventDate) - new Date(b.eventDate));
 
     if (upcoming.length === 0) {
       return { count: events.length, nextEvent: null };
@@ -60,7 +73,7 @@ export class EventsService {
 
     return {
       count: events.length,
-      nextEvent: upcoming[0].event,
+      nextEvent: upcoming[0],
     };
   }
 
@@ -99,8 +112,8 @@ export class EventsService {
         event,
         zonedDate: toZonedTime(new Date(event.eventDate), config.timeZone),
       }))
-      .filter(({ zonedDate }) => isSameWeek(zonedDate, startOfNextWeek))
-      .sort((a, b) => a.zonedDate - b.zonedDate)
+      .filter(({ zonedDate }) => isSameWeek(zonedDate, startOfNextWeek, { weekStartsOn: 1 }))
+      .sort(chronological)
       .map(({ event }) => event);
   }
 
@@ -119,8 +132,8 @@ export class EventsService {
         event,
         zonedDate: toZonedTime(new Date(event.eventDate), config.timeZone),
       }))
-      .filter(({ zonedDate }) => isSameWeek(zonedDate, startOfThisWeek))
-      .sort((a, b) => a.zonedDate - b.zonedDate)
+      .filter(({ zonedDate }) => isSameWeek(zonedDate, startOfThisWeek, { weekStartsOn: 1 }))
+      .sort(chronological)
       .map(({ event }) => event);
   }
 
@@ -136,7 +149,7 @@ export class EventsService {
         zonedDate: toZonedTime(new Date(event.eventDate), config.timeZone),
       }))
       .filter(({ zonedDate }) => isSameMonth(zonedDate, nowZoned))
-      .sort((a, b) => a.zonedDate - b.zonedDate)
+      .sort(chronological)
       .map(({ event }) => event);
   }
 
@@ -152,7 +165,7 @@ export class EventsService {
         zonedDate: toZonedTime(new Date(event.eventDate), config.timeZone),
       }))
       .filter(({ zonedDate }) => isSameDay(zonedDate, todayZoned))
-      .sort((a, b) => a.zonedDate - b.zonedDate)
+      .sort(chronological)
       .map(({ event }) => event);
   }
 
@@ -169,7 +182,7 @@ export class EventsService {
         zonedDate: toZonedTime(new Date(event.eventDate), config.timeZone),
       }))
       .filter(({ zonedDate }) => isSameDay(zonedDate, tomorrowZoned))
-      .sort((a, b) => a.zonedDate - b.zonedDate)
+      .sort(chronological)
       .map(({ event }) => event);
   }
 
@@ -188,14 +201,10 @@ export class EventsService {
           continue;
         }
 
-        const eventZoned = toZonedTime(
-          new Date(event.eventDate),
-          config.timeZone,
-        );
-
+        const date = new Date(event.eventDate);
         const isDue = event.hasTime
-          ? eventZoned <= nowZoned
-          : startOfDay(addDays(eventZoned, 1)) <= nowZoned;
+          ? date <= now
+          : startOfDay(addDays(toZonedTime(date, config.timeZone), 1)) <= nowZoned;
 
         if (!isDue) {
           continue;
@@ -216,20 +225,12 @@ export class EventsService {
       const event = store.events.find((e) => e.id === id);
       if (!event) return;
 
-      // --- обработка даты ---
-      if (patch.eventDate) {
-        // frontend уже присылает UTC ISO-строку, поэтому повторно не переводим
-        const utcDate = new Date(patch.eventDate);
-
-        // валидация: нельзя в прошлом
-        const nowZoned = toZonedTime(new Date(), config.timeZone);
-        const eventZoned = toZonedTime(utcDate, config.timeZone);
-
-        if (eventZoned < nowZoned) {
-          throw new Error("Нельзя установить дату события в прошлом");
-        }
-
-        event.eventDate = utcDate.toISOString();
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+        throw new EventValidationError("Неверные данные события");
+      }
+      if (Object.hasOwn(patch, "title")) validateTitle(patch.title);
+      if (Object.hasOwn(patch, "eventDate")) {
+        event.eventDate = normalizeDate(patch.eventDate, "Нельзя установить дату события в прошлом");
       }
 
       // --- обновление остальных полей ---

@@ -1,12 +1,12 @@
 import { telegramRequest } from "./telegram.client.js";
 import { parseTelegramMessage } from "./parser.js";
 import { metrics } from "../../utils/metrics.js";
-import { EventsService } from "../../services/events.service.js";
+import { EventsService, EventValidationError } from "../../services/events.service.js";
 import { EventsRepository } from "../../repositories/events.repository.js";
 import { formatEventDateForUser } from "../../utils/date.js";
 import { config } from "../../config/index.js";
 import { logger } from "../../utils/logger.js";
-import { handleTelegramCommand } from "./telegram.commands.js";
+import { handleTelegramCommand, sendReply } from "./telegram.commands.js";
 import { ensureDataStore, updateDataStore } from "../../utils/data-store.js";
 
 export class TelegramPolling {
@@ -42,79 +42,56 @@ export class TelegramPolling {
       });
 
       for (const update of updates) {
-        this.offset = update.update_id + 1;
         metrics.incTelegramUpdates();
-
-        const msg = update.message;
-        if (!msg?.text) continue;
-
-        const chatId = msg.chat.id;
-
-        // если ограничение задано и чат не тот — игнорируем
-        if (this.allowedChatId !== null && chatId !== this.allowedChatId) {
-          continue;
-        }
-
-        const text = msg.text.trim();
-
-        // обработка команд
-        if (text.startsWith("/")) {
-          const handled = await handleTelegramCommand({ text, chatId, token: this.token, eventsService: this.eventsService, dataFile: this.dataFile });
-          if (handled) continue;
-        }
-
-        //парсинг сообщения
-
-        const parsed = parseTelegramMessage(msg.text);
-        if (parsed.error) {
-          await telegramRequest(this.token, "sendMessage", {
-            chat_id: chatId,
-            text: `Ошибка: ${parsed.error}`,
-          });
-          continue;
-        }
-
-        let event;
-        try {
-          event = await this.eventsService.createEvent({
-            ...parsed,
-            chatId,
-          });
-        } catch (err) {
-          if (err.message === "Нельзя создать событие в прошлом") {
-            await telegramRequest(this.token, "sendMessage", {
-              chat_id: chatId,
-              text: "⚠️ Ошибка\n\nНельзя создать событие в прошлом",
-            });
-            continue;
-          }
-          logger.error("Error creating Telegram event", {
-            error: err,
-            chatId,
-          });
-          await telegramRequest(this.token, "sendMessage", {
-            chat_id: chatId,
-            text:
-              "⚠️ Ошибка\n\n" +
-              "Не удалось сохранить событие. Мы уже записали техническую ошибку и попробуем дальше работать нормально.",
-          });
-          continue;
-        }
-
-        const dateText = formatEventDateForUser(event, config.timeZone);
-        await telegramRequest(this.token, "sendMessage", {
-          chat_id: chatId,
-          text: `📌 Событие создано\n\n` + `${event.title}\n` + `${dateText}`,
-        });
+        await this.processMessage(update.message);
+        this.offset = update.update_id + 1;
+        await this.saveOffset();
       }
-
-      await this.saveOffset();
     } catch (err) {
       metrics.incTelegramErrors();
       logger.error("Telegram polling error", {
         error: err,
       });
     }
+  }
+
+  async processMessage(msg) {
+    if (!msg?.text) return;
+    const chatId = msg.chat.id;
+    if (this.allowedChatId !== null && chatId !== this.allowedChatId) return;
+
+    const text = msg.text.trim();
+    if (text.startsWith("/")) {
+      const handled = await handleTelegramCommand({
+        text, chatId, token: this.token, eventsService: this.eventsService, dataFile: this.dataFile,
+      });
+      if (handled) return;
+    }
+
+    const reply = text => sendReply(this.token, { chat_id: chatId, text });
+    const parsed = parseTelegramMessage(msg.text);
+    if (parsed.error || parsed.suggestedDate) {
+      return reply(parsed.suggestedDate
+        ? `Имели в виду ${parsed.suggestedDate}? Укажите эту дату в начале сообщения и отправьте его снова.`
+        : `Ошибка: ${parsed.error}`);
+    }
+
+    const { hasExplicitYear, ...eventInput } = parsed;
+    let event;
+    try {
+      event = await this.eventsService.createEvent({ ...eventInput, chatId });
+    } catch (err) {
+      if (!(err instanceof EventValidationError)) throw err;
+      if (err.message === "Нельзя создать событие в прошлом") {
+        return reply(hasExplicitYear
+          ? "⚠️ Нельзя создать событие в прошлом. Проверьте дату."
+          : "⚠️ Нельзя создать событие в прошлом. Проверьте дату или укажите год явно.");
+      }
+      return reply(`Ошибка: ${err.message}`);
+    }
+
+    const dateText = formatEventDateForUser(event, config.timeZone);
+    return reply(`📌 Событие создано\n\n${event.title}\n${dateText}`);
   }
 
   async start() {
